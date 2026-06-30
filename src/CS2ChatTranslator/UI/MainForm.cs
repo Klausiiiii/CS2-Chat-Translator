@@ -28,6 +28,10 @@ public partial class MainForm : Form
     private ChatMessage? _replyTarget;
     private bool _replyOnboardingShown;
 
+    private const string SeparatorText = "──────────  Neue Nachrichten  ──────────\n";
+    private int _separatorStart = -1;
+    private int _separatorEnd = -1;
+
     private sealed class MessageRange
     {
         public int Start;
@@ -74,7 +78,7 @@ public partial class MainForm : Form
             $"📖 {linesRead} Zeilen  •  💬 {_chatFound} Chat  •  🌐 {_translated} übersetzt";
     }
 
-    private void StartTailer()
+    private async void StartTailer()
     {
         if (string.IsNullOrWhiteSpace(_config.ConsoleLogPath) ||
             !File.Exists(_config.ConsoleLogPath))
@@ -82,9 +86,34 @@ public partial class MainForm : Form
             return;
         }
 
+        var path = _config.ConsoleLogPath;
+        var count = _config.BackfillMessageCount;
+        long startOffset = -1;
+
+        if (count > 0)
+        {
+            try
+            {
+                var (messages, endOffset) = await Task.Run(() => ChatLogBackfill.Read(path, count));
+                if (messages.Count > 0 && IsHandleCreated)
+                {
+                    await BackfillMessagesAsync(messages);
+                    AppendSeparator();
+                    startOffset = endOffset;
+                }
+            }
+            catch
+            {
+                // Backfill ist best-effort: bei Fehler ohne Verlauf live starten.
+                startOffset = -1;
+            }
+        }
+
         try
         {
-            _tailer = new ConsoleLogTailer(_config.ConsoleLogPath, startFromBeginning: false);
+            _tailer = startOffset >= 0
+                ? new ConsoleLogTailer(path, startOffset: startOffset)
+                : new ConsoleLogTailer(path, startFromBeginning: false);
             _tailer.LineRead += OnLineRead;
             _tailer.ErrorOccurred += OnTailerError;
             _tailer.Start();
@@ -94,6 +123,42 @@ public partial class MainForm : Form
             MessageBox.Show(this, $"Kann console.log nicht öffnen:\n{ex.Message}",
                 "Fehler", MessageBoxButtons.OK, MessageBoxIcon.Error);
         }
+    }
+
+    private async Task BackfillMessagesAsync(IReadOnlyList<ChatMessage> messages)
+    {
+        foreach (var m in messages)
+        {
+            _chatFound++;
+            _messages.Add(m);
+            AppendMessage(m);
+        }
+
+        foreach (var m in messages)
+        {
+            try
+            {
+                var result = await _translator.TranslateAsync(m.Original, _config.TargetLanguage);
+                m.Translation = result.Text;
+                m.TranslationFailed = result.Failed;
+                m.SourceLanguage = result.SourceLanguage;
+                if (!result.Failed) _translated++;
+            }
+            catch
+            {
+                m.Translation = m.Original;
+                m.TranslationFailed = true;
+            }
+            if (IsHandleCreated) UpdateMessageTranslation(m);
+        }
+    }
+
+    private void AppendSeparator()
+    {
+        _separatorStart = _chatBox.TextLength;
+        AppendColored(SeparatorText, Color.DimGray, _fontItalic!);
+        _separatorEnd = _chatBox.TextLength;
+        ScrollToBottom();
     }
 
     private void OnTailerError(object? sender, Exception ex)
@@ -255,6 +320,14 @@ public partial class MainForm : Form
         }
         _messages.RemoveRange(0, count);
 
+        // Trenner mitentfernen, sobald keine Verlauf-Nachricht mehr davor steht.
+        if (_separatorStart >= 0 && cutEnd >= _separatorStart)
+        {
+            cutEnd = Math.Max(cutEnd, _separatorEnd);
+            _separatorStart = -1;
+            _separatorEnd = -1;
+        }
+
         if (cutEnd > 0)
         {
             SendMessage(_chatBox.Handle, WM_SETREDRAW, IntPtr.Zero, IntPtr.Zero);
@@ -267,6 +340,11 @@ public partial class MainForm : Form
                     r.Start -= cutEnd;
                     r.TranslationStart -= cutEnd;
                     r.End -= cutEnd;
+                }
+                if (_separatorStart >= 0)
+                {
+                    _separatorStart -= cutEnd;
+                    _separatorEnd -= cutEnd;
                 }
             }
             finally
