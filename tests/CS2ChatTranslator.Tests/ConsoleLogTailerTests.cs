@@ -92,6 +92,43 @@ public class ConsoleLogTailerTests : IDisposable
         Assert.Contains("[ALL] x: half-message", received);
     }
 
+    [Fact]
+    public async Task StartOffset_SkipsContentBeforeOffset()
+    {
+        File.WriteAllText(_path, "[ALL] hist: one\n", Encoding.UTF8);
+        var offset = new FileInfo(_path).Length;
+        File.AppendAllText(_path, "[ALL] hist: two\n", Encoding.UTF8);
+
+        var received = new List<string>();
+        using var tailer = new ConsoleLogTailer(_path, TimeSpan.FromMilliseconds(50), startOffset: offset);
+        tailer.LineRead += (_, line) => { lock (received) received.Add(line); };
+        tailer.Start();
+
+        await WaitUntil(() => received.Contains("[ALL] hist: two"), TimeSpan.FromSeconds(3));
+
+        Assert.Contains("[ALL] hist: two", received);
+        Assert.DoesNotContain("[ALL] hist: one", received);
+    }
+
+    [Fact]
+    public async Task StartOffset_BeyondFileLength_DoesNotThrow()
+    {
+        File.WriteAllText(_path, "[ALL] hist: one\n", Encoding.UTF8);
+        var bogusOffset = new FileInfo(_path).Length + 10_000;
+
+        var received = new List<string>();
+        using var tailer = new ConsoleLogTailer(_path, TimeSpan.FromMilliseconds(50), startOffset: bogusOffset);
+        tailer.LineRead += (_, line) => { lock (received) received.Add(line); };
+        tailer.Start();
+
+        await Task.Delay(150);
+        File.AppendAllText(_path, "[ALL] fresh: line\n", Encoding.UTF8);
+        await WaitUntil(() => received.Contains("[ALL] fresh: line"), TimeSpan.FromSeconds(3));
+
+        Assert.Contains("[ALL] fresh: line", received);
+        Assert.DoesNotContain("[ALL] hist: one", received);
+    }
+
     private static async Task WaitUntil(Func<bool> condition, TimeSpan timeout)
     {
         var deadline = DateTime.UtcNow + timeout;
